@@ -239,3 +239,13 @@ func (c *Client) FetchTableData(ctx context.Context, tableInfo TableInfo, res ch
 
 	return nil
 }
+
+// IsCDCEnabled returns true if CDC is enabled in the spec
+func (c *Client) IsCDCEnabled() bool {
+	return c.Spec.CDCConfig != nil && c.Spec.CDCConfig.Enabled
+}
+
+// GetCDCConfig returns the CDC configuration
+func (c *Client) GetCDCConfig() *CDCConfig {
+	return c.Spec.CDCConfig
+}

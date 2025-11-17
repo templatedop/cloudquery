@@ -37,6 +37,12 @@ func (c *PluginClient) Sync(ctx context.Context, options plugin.SyncOptions, res
 		return err
 	}
 
+	// Check if CDC mode is enabled
+	if c.dbClient.IsCDCEnabled() {
+		return c.syncCDC(ctx, tt, res)
+	}
+
+	// Regular batch sync mode
 	schedulerOptions := []scheduler.SyncOption{scheduler.WithSyncDeterministicCQID(options.DeterministicCQID)}
 	if options.Shard != nil {
 		schedulerOptions = append(schedulerOptions, scheduler.WithShard(options.Shard.Num, options.Shard.Total))
@@ -48,6 +54,91 @@ func (c *PluginClient) Sync(ctx context.Context, options plugin.SyncOptions, res
 	}
 
 	return nil
+}
+
+// syncCDC performs Change Data Capture streaming
+func (c *PluginClient) syncCDC(ctx context.Context, tables schema.Tables, res chan<- message.SyncMessage) error {
+	cdcConfig := c.dbClient.GetCDCConfig()
+
+	c.logger.Info().
+		Bool("initial_snapshot", cdcConfig.InitialSnapshot).
+		Str("plugin", cdcConfig.Plugin).
+		Msg("Starting CDC mode")
+
+	// Step 1: Perform initial snapshot if enabled
+	if cdcConfig.InitialSnapshot {
+		c.logger.Info().Msg("Performing initial snapshot")
+
+		// Use regular sync for initial snapshot
+		schedulerOptions := []scheduler.SyncOption{scheduler.WithSyncDeterministicCQID(true)}
+		err := c.scheduler.Sync(ctx, c.dbClient, tables, res, schedulerOptions...)
+		if err != nil {
+			return fmt.Errorf("failed to perform initial snapshot: %w", err)
+		}
+
+		c.logger.Info().Msg("Initial snapshot completed")
+	}
+
+	// Step 2: Initialize CDC client
+	cdcClient, err := client.NewCDCClient(ctx, c.logger, c.config.ConnectionString, cdcConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create CDC client: %w", err)
+	}
+	defer cdcClient.Close(ctx)
+
+	// Initialize replication slot and publication
+	if err := cdcClient.Initialize(ctx); err != nil {
+		return fmt.Errorf("failed to initialize CDC: %w", err)
+	}
+
+	// Start replication
+	if err := cdcClient.StartReplication(ctx); err != nil {
+		return fmt.Errorf("failed to start replication: %w", err)
+	}
+
+	c.logger.Info().Msg("Streaming CDC changes...")
+
+	// Step 3: Stream changes
+	handler := client.NewCDCHandler(c.logger, tables)
+
+	for {
+		select {
+		case <-ctx.Done():
+			c.logger.Info().Msg("CDC streaming stopped by context")
+			return ctx.Err()
+
+		default:
+			// Receive WAL message
+			cdcMsg, err := cdcClient.ReceiveMessage(ctx, cdcConfig.PollInterval.Duration())
+			if err != nil {
+				c.logger.Warn().Err(err).Msg("Failed to receive CDC message")
+				continue
+			}
+
+			if cdcMsg == nil {
+				continue
+			}
+
+			// Handle the message
+			messages, err := handler.HandleCDCMessage(ctx, cdcMsg)
+			if err != nil {
+				c.logger.Warn().Err(err).Msg("Failed to handle CDC message")
+				continue
+			}
+
+			// Send messages to output channel
+			for _, msg := range messages {
+				res <- msg
+			}
+
+			// Send status update periodically
+			if cdcMsg.Type == client.CDCMessageTypeData {
+				if err := cdcClient.SendStandbyStatusUpdate(ctx, cdcMsg.WALEnd); err != nil {
+					c.logger.Warn().Err(err).Msg("Failed to send status update")
+				}
+			}
+		}
+	}
 }
 
 func (c *PluginClient) Tables(_ context.Context, options plugin.TableOptions) (schema.Tables, error) {
